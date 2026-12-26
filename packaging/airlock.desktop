@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Airlock
+GenericName=Wi-Fi Manager
+Comment=Gestor minimalista de redes Wi-Fi guardadas, contraseñas, QR y auto-conexión
+Exec=airlock
+Icon=airlock
+Terminal=false
+Type=Application
+Categories=Network;System;Utility;
+Keywords=wifi;wireless;network;password;qr;autoconnect;
+StartupWMClass=airlock
