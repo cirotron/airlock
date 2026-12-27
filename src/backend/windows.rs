@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,22 +21,59 @@ fn unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn unescape_xml(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+/// Single-pass XML entity decoder supporting predefined entities and numeric character references
+/// without double-decoding (e.g. `&amp;lt;` -> `&lt;`, NOT `<`).
+pub fn unescape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = after_amp.find(';') {
+            let entity = &after_amp[..semi_idx];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi_idx + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+
+    out.push_str(rest);
+    out
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+/// Extracts raw XML element content preserving leading/trailing spaces (needed for SSIDs & keys).
+fn extract_xml_tag_raw(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();
     let rest = &xml[start..];
     let end = rest.find(&close)?;
-    Some(unescape_xml(rest[..end].trim()))
+    Some(unescape_xml(&rest[..end]))
+}
+
+fn extract_xml_tag_trimmed(xml: &str, tag: &str) -> Option<String> {
+    extract_xml_tag_raw(xml, tag).map(|s| s.trim().to_string())
 }
 
 pub fn parse_windows_auth(auth: &str) -> SecurityType {
@@ -52,16 +89,16 @@ pub fn parse_windows_auth(auth: &str) -> SecurityType {
 }
 
 pub fn parse_windows_profile_xml(xml: &str, active_ssid: Option<&str>) -> Option<WifiProfile> {
-    let profile_name = extract_xml_tag(xml, "name")?;
-    let ssid = extract_xml_tag(xml, "SSID")
-        .and_then(|ssid_block| extract_xml_tag(&ssid_block, "name"))
+    let profile_name = extract_xml_tag_raw(xml, "name")?;
+    let ssid = extract_xml_tag_raw(xml, "SSID")
+        .and_then(|ssid_block| extract_xml_tag_raw(&ssid_block, "name"))
         .unwrap_or_else(|| profile_name.clone());
 
-    let autoconnect = extract_xml_tag(xml, "connectionMode")
+    let autoconnect = extract_xml_tag_trimmed(xml, "connectionMode")
         .map(|m| m.eq_ignore_ascii_case("auto"))
         .unwrap_or(false);
 
-    let security = extract_xml_tag(xml, "authentication")
+    let security = extract_xml_tag_trimmed(xml, "authentication")
         .map(|a| parse_windows_auth(&a))
         .unwrap_or(SecurityType::Unknown(String::new()));
 
@@ -86,13 +123,13 @@ pub fn parse_windows_profile_xml(xml: &str, active_ssid: Option<&str>) -> Option
 }
 
 pub fn parse_windows_key_material(xml: &str) -> Option<String> {
-    let protected = extract_xml_tag(xml, "protected")
+    let protected = extract_xml_tag_trimmed(xml, "protected")
         .map(|p| p.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     if protected {
         return None;
     }
-    extract_xml_tag(xml, "keyMaterial").filter(|s| !s.is_empty())
+    extract_xml_tag_raw(xml, "keyMaterial").filter(|s| !s.is_empty())
 }
 
 pub fn parse_windows_active_ssid(output: &str) -> Option<String> {
@@ -109,6 +146,26 @@ pub fn parse_windows_active_ssid(output: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn remove_temp_dir_strict(dir: &Path, scrub_files: bool) -> Result<(), String> {
+    if scrub_files && let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Ok(meta) = fs::metadata(&path)
+            {
+                let zeros = vec![0u8; meta.len() as usize];
+                let _ = fs::write(&path, zeros);
+            }
+        }
+    }
+    fs::remove_dir_all(dir).map_err(|e| {
+        format!(
+            "No se pudo eliminar el directorio temporal {}: {e}",
+            dir.display()
+        )
+    })
 }
 
 fn run_netsh(args: &[&str]) -> Result<String, String> {
@@ -159,8 +216,9 @@ impl WifiBackend for WindowsBackend {
                 }
             }
         }
-        let _ = fs::remove_dir_all(&tmp);
+        let cleanup_res = remove_temp_dir_strict(&tmp, false);
         res?;
+        cleanup_res?;
 
         profiles.sort_by(|a, b| {
             b.is_active
@@ -197,8 +255,9 @@ impl WifiBackend for WindowsBackend {
                 }
             }
         }
-        let _ = fs::remove_dir_all(&tmp);
+        let cleanup_res = remove_temp_dir_strict(&tmp, true);
         res?;
+        cleanup_res?;
         Ok(key)
     }
 
@@ -236,7 +295,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_windows_wlan_xml() {
+    fn parses_windows_wlan_xml_and_preserves_spaces_and_entities() {
         let xml = r#"
 <?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
@@ -254,7 +313,7 @@ mod tests {
             </authEncryption>
             <sharedKey>
                 <protected>false</protected>
-                <keyMaterial>secret&lt;123&gt;</keyMaterial>
+                <keyMaterial> secret&amp;lt;123&gt;&#x21; </keyMaterial>
             </sharedKey>
         </security>
     </MSM>
@@ -267,7 +326,12 @@ mod tests {
         assert_eq!(profile.security, SecurityType::Wpa);
         assert_eq!(
             parse_windows_key_material(xml),
-            Some("secret<123>".to_string())
+            Some(" secret&lt;123>! ".to_string())
         );
+    }
+
+    #[test]
+    fn unescape_xml_does_not_double_decode() {
+        assert_eq!(unescape_xml("&amp;lt;&amp;amp;&#65;&#x42;"), "&lt;&amp;AB");
     }
 }

@@ -1,10 +1,12 @@
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 
 use image::{GrayImage, Luma};
 use qrcode::{Color, QrCode};
 use serde::Serialize;
 
-use crate::model::{PasswordState, WifiProfile};
+use crate::model::{PasswordState, SecurityType, WifiProfile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -36,15 +38,10 @@ struct ExportRecord<'a> {
     ssid: &'a str,
     security: &'a str,
     autoconnect: bool,
-    password: String,
-    qr_payload: String,
-}
-
-fn password_as_str(profile: &WifiProfile) -> &str {
-    match &profile.password {
-        PasswordState::Loaded(Some(p)) => p.as_str(),
-        _ => "",
-    }
+    password: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    password_error: Option<&'a str>,
+    qr_payload: Option<String>,
 }
 
 fn escape_csv(value: &str) -> String {
@@ -58,15 +55,23 @@ fn escape_csv(value: &str) -> String {
 pub fn format_export(profiles: &[WifiProfile], format: ExportFormat) -> Result<String, String> {
     match format {
         ExportFormat::Csv => {
-            let mut out = String::from("ssid,security,autoconnect,password,qr_payload\n");
+            let mut out =
+                String::from("ssid,security,autoconnect,password,qr_payload,password_error\n");
             for p in profiles {
+                let (pass, err) = match &p.password {
+                    PasswordState::Loaded(Some(pw)) => (pw.as_str(), ""),
+                    PasswordState::Error(e) => ("", e.as_str()),
+                    _ => ("", ""),
+                };
+                let qr = p.qr_payload().unwrap_or_default();
                 out.push_str(&format!(
-                    "{},{},{},{},{}\n",
+                    "{},{},{},{},{},{}\n",
                     escape_csv(&p.ssid),
                     escape_csv(p.security.label()),
                     p.autoconnect,
-                    escape_csv(password_as_str(p)),
-                    escape_csv(&p.qr_payload()),
+                    escape_csv(pass),
+                    escape_csv(&qr),
+                    escape_csv(err),
                 ));
             }
             Ok(out)
@@ -74,12 +79,20 @@ pub fn format_export(profiles: &[WifiProfile], format: ExportFormat) -> Result<S
         ExportFormat::Json => {
             let records: Vec<ExportRecord<'_>> = profiles
                 .iter()
-                .map(|p| ExportRecord {
-                    ssid: &p.ssid,
-                    security: p.security.label(),
-                    autoconnect: p.autoconnect,
-                    password: password_as_str(p).to_string(),
-                    qr_payload: p.qr_payload(),
+                .map(|p| {
+                    let (password, password_error) = match &p.password {
+                        PasswordState::Loaded(Some(pw)) => (Some(pw.as_str()), None),
+                        PasswordState::Error(e) => (None, Some(e.as_str())),
+                        _ => (None, None),
+                    };
+                    ExportRecord {
+                        ssid: &p.ssid,
+                        security: p.security.label(),
+                        autoconnect: p.autoconnect,
+                        password,
+                        password_error,
+                        qr_payload: p.qr_payload(),
+                    }
                 })
                 .collect();
             serde_json::to_string_pretty(&records)
@@ -91,20 +104,54 @@ pub fn format_export(profiles: &[WifiProfile], format: ExportFormat) -> Result<S
                 if idx > 0 {
                     out.push_str("\n---\n");
                 }
-                let pass = password_as_str(p);
-                let pass_display = if pass.is_empty() { "(sin clave)" } else { pass };
+                let pass_display = match (&p.security, &p.password) {
+                    (SecurityType::Open, _) => "(red abierta)".to_string(),
+                    (_, PasswordState::Loaded(Some(pw))) => pw.clone(),
+                    (_, PasswordState::Loaded(None)) => "(sin clave)".to_string(),
+                    (_, PasswordState::Error(e)) => format!("(ERROR al leer clave: {e})"),
+                    _ => "(clave no cargada)".to_string(),
+                };
+                let qr_display = p
+                    .qr_payload()
+                    .unwrap_or_else(|| "(no disponible sin clave)".to_string());
                 out.push_str(&format!(
                     "SSID: {}\nSeguridad: {}\nAuto-Connect: {}\nContraseña: {}\nQR: {}\n",
                     p.ssid,
                     p.security.label(),
                     if p.autoconnect { "sí" } else { "no" },
                     pass_display,
-                    p.qr_payload(),
+                    qr_display,
                 ));
             }
             Ok(out)
         }
     }
+}
+
+/// Writes exported plaintext credentials with restrictive owner-only permissions (`0600`) on Unix.
+pub fn write_restricted_file(path: &Path, content: &str) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("Error al abrir archivo para escritura: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("No se pudieron establecer permisos 0600 en el archivo: {e}"))?;
+    }
+
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("Error al escribir archivo: {e}"))
 }
 
 pub fn save_qr_png(payload: &str, path: &Path) -> Result<(), String> {
@@ -137,31 +184,54 @@ pub fn save_qr_png(payload: &str, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::SecurityType;
 
     fn sample_profiles() -> Vec<WifiProfile> {
-        vec![WifiProfile {
-            id: "uuid-1".into(),
-            ssid: "Eventek, \"Live\"".into(),
-            security: SecurityType::Wpa,
-            autoconnect: false,
-            is_active: true,
-            password: PasswordState::Loaded(Some("clave123".into())),
-        }]
+        vec![
+            WifiProfile {
+                id: "uuid-1".into(),
+                ssid: "Eventek, \"Live\"".into(),
+                security: SecurityType::Wpa,
+                autoconnect: false,
+                is_active: true,
+                password: PasswordState::Loaded(Some("clave123".into())),
+            },
+            WifiProfile {
+                id: "uuid-2".into(),
+                ssid: "FailedNet".into(),
+                security: SecurityType::Wpa,
+                autoconnect: true,
+                is_active: false,
+                password: PasswordState::Error("permission denied".into()),
+            },
+        ]
     }
 
     #[test]
-    fn exports_valid_csv() {
+    fn exports_valid_csv_without_fake_nopass() {
         let csv = format_export(&sample_profiles(), ExportFormat::Csv).unwrap();
-        assert!(csv.starts_with("ssid,security,autoconnect,password,qr_payload\n"));
+        assert!(csv.starts_with("ssid,security,autoconnect,password,qr_payload,password_error\n"));
         assert!(csv.contains("\"Eventek, \"\"Live\"\"\",WPA/WPA2,false,clave123,"));
+        assert!(csv.contains("FailedNet,WPA/WPA2,true,,,permission denied"));
+        assert!(!csv.contains("WIFI:T:nopass;S:FailedNet"));
     }
 
     #[test]
-    fn exports_valid_json() {
+    fn exports_valid_json_with_error_field() {
         let json = format_export(&sample_profiles(), ExportFormat::Json).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["ssid"], "Eventek, \"Live\"");
         assert_eq!(parsed[0]["password"], "clave123");
+        assert_eq!(parsed[1]["ssid"], "FailedNet");
+        assert!(parsed[1]["password"].is_null());
+        assert!(parsed[1]["qr_payload"].is_null());
+        assert_eq!(parsed[1]["password_error"], "permission denied");
+    }
+
+    #[test]
+    fn exports_txt_marks_password_error_and_omits_nopass_qr() {
+        let txt = format_export(&sample_profiles(), ExportFormat::Txt).unwrap();
+        assert!(txt.contains("Contraseña: (ERROR al leer clave: permission denied)"));
+        assert!(txt.contains("QR: (no disponible sin clave)"));
+        assert!(!txt.contains("WIFI:T:nopass;S:FailedNet"));
     }
 }

@@ -11,7 +11,7 @@ use eframe::egui::{
 use qrcode::{Color as QrColor, QrCode};
 
 use crate::backend::create_backend;
-use crate::export::{ExportFormat, format_export, save_qr_png};
+use crate::export::{ExportFormat, format_export, save_qr_png, write_restricted_file};
 use crate::model::{PasswordState, SecurityType, WifiProfile};
 
 const BG_CANVAS: Color32 = Color32::from_rgb(14, 17, 23);
@@ -91,12 +91,14 @@ enum WorkerEvent {
         result: Result<(), String>,
     },
     ConnectionChanged {
+        id: String,
         ssid: String,
         connected: bool,
         result: Result<(), String>,
     },
     ExportFinished {
         path: PathBuf,
+        failed_ssids: Vec<String>,
         result: Result<usize, String>,
     },
 }
@@ -171,6 +173,7 @@ impl AirlockApp {
                     WorkerCmd::Connect { id, ssid } => {
                         let result = backend.connect(&id, &ssid);
                         WorkerEvent::ConnectionChanged {
+                            id,
                             ssid,
                             connected: true,
                             result,
@@ -179,6 +182,7 @@ impl AirlockApp {
                     WorkerCmd::Disconnect { id, ssid } => {
                         let result = backend.disconnect(&id, &ssid);
                         WorkerEvent::ConnectionChanged {
+                            id,
                             ssid,
                             connected: false,
                             result,
@@ -189,23 +193,33 @@ impl AirlockApp {
                         format,
                         path,
                     } => {
+                        let mut failed_ssids = Vec::new();
                         for p in &mut profiles {
-                            if matches!(p.password, PasswordState::NotLoaded)
-                                && p.security != SecurityType::Open
+                            if matches!(
+                                p.password,
+                                PasswordState::NotLoaded | PasswordState::Error(_)
+                            ) && p.security != SecurityType::Open
                             {
                                 match backend.get_password(&p.id, &p.ssid) {
                                     Ok(pass) => p.password = PasswordState::Loaded(pass),
-                                    Err(e) => p.password = PasswordState::Error(e),
+                                    Err(e) => {
+                                        failed_ssids.push(p.ssid.clone());
+                                        p.password = PasswordState::Error(e);
+                                    }
                                 }
+                            } else if matches!(p.password, PasswordState::Loading) {
+                                failed_ssids.push(p.ssid.clone());
                             }
                         }
                         let count = profiles.len();
                         let result = format_export(&profiles, format).and_then(|content| {
-                            std::fs::write(&path, content)
-                                .map(|()| count)
-                                .map_err(|e| format!("Error al escribir archivo: {e}"))
+                            write_restricted_file(&path, &content).map(|()| count)
                         });
-                        WorkerEvent::ExportFinished { path, result }
+                        WorkerEvent::ExportFinished {
+                            path,
+                            failed_ssids,
+                            result,
+                        }
                     }
                 };
                 if event_tx.send(event).is_err() {
@@ -249,22 +263,14 @@ impl AirlockApp {
                     self.loading_list = false;
                     match res {
                         Ok(new_profiles) => {
-                            // Preserve already-loaded passwords across refreshes
-                            let prev_passwords: std::collections::HashMap<String, PasswordState> =
-                                self.profiles
-                                    .iter()
-                                    .filter(|p| matches!(p.password, PasswordState::Loaded(_)))
-                                    .map(|p| (p.id.clone(), p.password.clone()))
-                                    .collect();
-                            self.profiles = new_profiles
-                                .into_iter()
-                                .map(|mut p| {
-                                    if let Some(prev) = prev_passwords.get(&p.id) {
-                                        p.password = prev.clone();
-                                    }
-                                    p
-                                })
-                                .collect();
+                            // Invalidate cached passwords on refresh so changes in the OS are reflected.
+                            self.revealed_ids.clear();
+                            if let Some(modal_id) = &self.qr_modal_id
+                                && !new_profiles.iter().any(|p| &p.id == modal_id)
+                            {
+                                self.qr_modal_id = None;
+                            }
+                            self.profiles = new_profiles;
                         }
                         Err(e) => self.set_toast(format!("Error al listar redes: {e}"), true),
                     }
@@ -369,11 +375,12 @@ impl AirlockApp {
                     }
                 }
                 WorkerEvent::ConnectionChanged {
+                    id,
                     ssid,
                     connected,
                     result,
                 } => {
-                    self.busy_ids.clear();
+                    self.busy_ids.remove(&id);
                     match result {
                         Ok(()) => {
                             let verb = if connected {
@@ -390,13 +397,33 @@ impl AirlockApp {
                         }
                     }
                 }
-                WorkerEvent::ExportFinished { path, result } => {
+                WorkerEvent::ExportFinished {
+                    path,
+                    failed_ssids,
+                    result,
+                } => {
                     self.bulk_busy = false;
                     match result {
-                        Ok(count) => {
+                        Ok(count) if failed_ssids.is_empty() => {
                             self.set_toast(
                                 format!("Exportadas {count} redes en {}", path.display()),
                                 false,
+                            );
+                        }
+                        Ok(count) => {
+                            let sample = failed_ssids
+                                .iter()
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.set_toast(
+                                format!(
+                                    "Exportación incompleta ({count} redes en {}): falló la lectura de clave en {} red(es): {sample}",
+                                    path.display(),
+                                    failed_ssids.len()
+                                ),
+                                true,
                             );
                         }
                         Err(e) => self.set_toast(e, true),
@@ -507,21 +534,33 @@ impl AirlockApp {
                             let _ = self.cmd_tx.send(WorkerCmd::Refresh);
                         }
 
-                        // Export dropdown
-                        ui.menu_button("↓ Exportar", |ui| {
-                            ui.set_min_width(130.0);
-                            if ui.button("Exportar CSV").clicked() {
-                                ui.close();
-                                self.trigger_export(ExportFormat::Csv);
-                            }
-                            if ui.button("Exportar JSON").clicked() {
-                                ui.close();
-                                self.trigger_export(ExportFormat::Json);
-                            }
-                            if ui.button("Exportar TXT").clicked() {
-                                ui.close();
-                                self.trigger_export(ExportFormat::Txt);
-                            }
+                        // Export dropdown (disabled while loading or other operations are pending)
+                        let can_export = !self.loading_list
+                            && !self.bulk_busy
+                            && self.busy_ids.is_empty()
+                            && !self.profiles.is_empty();
+                        ui.add_enabled_ui(can_export, |ui| {
+                            ui.menu_button("↓ Exportar", |ui| {
+                                ui.set_min_width(175.0);
+                                ui.label(
+                                    RichText::new("⚠ Incluye claves en texto plano")
+                                        .size(11.0)
+                                        .color(ACCENT_AMBER),
+                                );
+                                ui.separator();
+                                if ui.button("Exportar CSV").clicked() {
+                                    ui.close();
+                                    self.trigger_export(ExportFormat::Csv);
+                                }
+                                if ui.button("Exportar JSON").clicked() {
+                                    ui.close();
+                                    self.trigger_export(ExportFormat::Json);
+                                }
+                                if ui.button("Exportar TXT").clicked() {
+                                    ui.close();
+                                    self.trigger_export(ExportFormat::Txt);
+                                }
+                            });
                         });
 
                         // Bulk disable autoconnect
@@ -647,8 +686,23 @@ impl AirlockApp {
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    let payload = profile.qr_payload();
-                    draw_qr_widget(ui, &payload, 230.0);
+                    let payload_opt = profile.qr_payload();
+                    if let Some(payload) = &payload_opt {
+                        draw_qr_widget(ui, payload, 230.0);
+                    } else {
+                        Frame::new()
+                            .fill(BG_INPUT)
+                            .stroke(Stroke::new(1.0, ACCENT_DANGER.gamma_multiply(0.5)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(16))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("No se puede generar el código QR sin la contraseña de esta red protegida.")
+                                        .color(ACCENT_DANGER)
+                                        .size(12.5),
+                                );
+                            });
+                    }
 
                     ui.add_space(12.0);
                     ui.label(
@@ -662,7 +716,8 @@ impl AirlockApp {
                         PasswordState::Loaded(Some(p)) => p.as_str(),
                         PasswordState::Loaded(None) => "(Red abierta / sin clave)",
                         PasswordState::Loading => "Cargando...",
-                        _ => "—",
+                        PasswordState::Error(e) => e.as_str(),
+                        PasswordState::NotLoaded => "—",
                     };
                     ui.label(
                         RichText::new(pass_display)
@@ -673,7 +728,10 @@ impl AirlockApp {
 
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Copiar clave").clicked()
+                        let has_pass = matches!(&profile.password, PasswordState::Loaded(Some(_)));
+                        if ui
+                            .add_enabled(has_pass, egui::Button::new("Copiar clave"))
+                            .clicked()
                             && let PasswordState::Loaded(Some(p)) = &profile.password
                         {
                             ctx.copy_text(p.clone());
@@ -682,33 +740,35 @@ impl AirlockApp {
                                 false,
                             );
                         }
-                        if ui.button("Copiar texto QR").clicked() {
-                            ctx.copy_text(payload.clone());
-                            self.set_toast("Cadena WIFI QR copiada", false);
-                        }
-                        if ui.button("Guardar PNG").clicked() {
-                            let safe_name: String = profile
-                                .ssid
-                                .chars()
-                                .map(|c| {
-                                    if c.is_alphanumeric() || c == '-' || c == '_' {
-                                        c
-                                    } else {
-                                        '_'
+                        if let Some(payload) = &payload_opt {
+                            if ui.button("Copiar texto QR").clicked() {
+                                ctx.copy_text(payload.clone());
+                                self.set_toast("Cadena WIFI QR copiada", false);
+                            }
+                            if ui.button("Guardar PNG").clicked() {
+                                let safe_name: String = profile
+                                    .ssid
+                                    .chars()
+                                    .map(|c| {
+                                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                                            c
+                                        } else {
+                                            '_'
+                                        }
+                                    })
+                                    .collect();
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name(format!("qr-{safe_name}.png"))
+                                    .add_filter("PNG", &["png"])
+                                    .save_file()
+                                {
+                                    match save_qr_png(payload, &path) {
+                                        Ok(()) => self.set_toast(
+                                            format!("QR guardado en {}", path.display()),
+                                            false,
+                                        ),
+                                        Err(e) => self.set_toast(e, true),
                                     }
-                                })
-                                .collect();
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name(format!("qr-{safe_name}.png"))
-                                .add_filter("PNG", &["png"])
-                                .save_file()
-                            {
-                                match save_qr_png(&payload, &path) {
-                                    Ok(()) => self.set_toast(
-                                        format!("QR guardado en {}", path.display()),
-                                        false,
-                                    ),
-                                    Err(e) => self.set_toast(e, true),
                                 }
                             }
                         }

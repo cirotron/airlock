@@ -44,11 +44,11 @@ pub fn parse_key_mgmt(raw: &str) -> SecurityType {
 pub fn parse_nmcli_list(output: &str) -> Vec<WifiProfile> {
     let mut profiles = Vec::new();
     for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
             continue;
         }
-        let fields = split_nmcli_terse(trimmed);
+        let fields = split_nmcli_terse(line);
         if fields.len() < 5 {
             continue;
         }
@@ -73,6 +73,17 @@ pub fn parse_nmcli_list(output: &str) -> Vec<WifiProfile> {
     profiles
 }
 
+/// Parses `nmcli -e no -s -g psk,wep-key0` output preserving leading/trailing spaces in passwords.
+pub fn parse_nmcli_password_output(output: &str) -> Option<String> {
+    for line in output.split('\n') {
+        let pass = line.strip_suffix('\r').unwrap_or(line);
+        if !pass.is_empty() {
+            return Some(pass.to_string());
+        }
+    }
+    None
+}
+
 fn run_nmcli(args: &[&str]) -> Result<String, String> {
     let output = Command::new("nmcli")
         .args(args)
@@ -94,7 +105,10 @@ fn run_nmcli(args: &[&str]) -> Result<String, String> {
 }
 
 fn fetch_profile_metadata(uuid: &str) -> (Option<String>, SecurityType) {
+    // `-e no` disables nmcli's backslash escaping so SSIDs with `:` or `\` are returned verbatim.
     let Ok(out) = run_nmcli(&[
+        "-e",
+        "no",
         "-g",
         "802-11-wireless.ssid,802-11-wireless-security.key-mgmt",
         "connection",
@@ -104,10 +118,9 @@ fn fetch_profile_metadata(uuid: &str) -> (Option<String>, SecurityType) {
     ]) else {
         return (None, SecurityType::Unknown(String::new()));
     };
-    let mut lines = out.lines();
+    let mut lines = out.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     let ssid = lines
         .next()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let key_mgmt = lines.next().unwrap_or("");
@@ -149,7 +162,10 @@ impl WifiBackend for LinuxBackend {
     }
 
     fn get_password(&self, id: &str, _ssid: &str) -> Result<Option<String>, String> {
+        // `-e no` disables escaping so passwords with `:` or `\` are preserved verbatim.
         let out = run_nmcli(&[
+            "-e",
+            "no",
             "-s",
             "-g",
             "802-11-wireless-security.psk,802-11-wireless-security.wep-key0",
@@ -158,13 +174,7 @@ impl WifiBackend for LinuxBackend {
             "uuid",
             id,
         ])?;
-        for line in out.lines() {
-            let pass = line.trim();
-            if !pass.is_empty() {
-                return Ok(Some(pass.to_string()));
-            }
-        }
-        Ok(None)
+        Ok(parse_nmcli_password_output(&out))
     }
 
     fn set_autoconnect(&self, id: &str, _ssid: &str, enabled: bool) -> Result<(), String> {
@@ -231,5 +241,18 @@ dd31389b:802-11-wireless:yes:no:Loco5AC\\:9C05D69A8B58
         assert_eq!(profiles[1].ssid, "Loco5AC:9C05D69A8B58");
         assert!(!profiles[1].is_active);
         assert!(profiles[1].autoconnect);
+    }
+
+    #[test]
+    fn preserves_spaces_and_special_chars_in_nmcli_password() {
+        assert_eq!(
+            parse_nmcli_password_output("  pass:with\\spaces  \n\n"),
+            Some("  pass:with\\spaces  ".to_string())
+        );
+        assert_eq!(
+            parse_nmcli_password_output("\nwepkey123\n"),
+            Some("wepkey123".to_string())
+        );
+        assert_eq!(parse_nmcli_password_output("\n\n"), None);
     }
 }
