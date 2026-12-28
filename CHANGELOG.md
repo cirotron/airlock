@@ -2,6 +2,12 @@
 
 Todos los cambios relevantes de **Airlock** se documentan en este archivo.
 
+## [0.1.3] - 2026-12-28
+
+### Corregido
+- **macOS (`known-networks.plist`):** las claves `SecurityType` y `AutoJoinDisabled` solo se leen en el nivel raíz del diccionario de cada red, ignorando diccionarios o arrays anidados.
+- **Windows (errores simultáneos):** si fallan tanto `netsh` como la limpieza del directorio temporal, ahora se informan ambos errores combinados en lugar de descartar el error de limpieza.
+
 ## [0.1.2] - 2026-12-27
 
 ### Corregido

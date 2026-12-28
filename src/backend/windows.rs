@@ -209,6 +209,20 @@ fn remove_temp_dir_strict(dir: &Path, scrub_files: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn combine_op_and_cleanup<T>(
+    op_res: Result<T, String>,
+    cleanup_res: Result<(), String>,
+) -> Result<T, String> {
+    match (op_res, cleanup_res) {
+        (Ok(val), Ok(())) => Ok(val),
+        (Ok(_), Err(clean_err)) => Err(clean_err),
+        (Err(op_err), Ok(())) => Err(op_err),
+        (Err(op_err), Err(clean_err)) => Err(format!(
+            "{op_err}; además falló la limpieza de archivos temporales: {clean_err}"
+        )),
+    }
+}
+
 fn run_netsh(args: &[&str]) -> Result<String, String> {
     let output = Command::new("netsh")
         .args(args)
@@ -258,8 +272,7 @@ impl WifiBackend for WindowsBackend {
             }
         }
         let cleanup_res = remove_temp_dir_strict(&tmp, false);
-        res?;
-        cleanup_res?;
+        combine_op_and_cleanup(res, cleanup_res)?;
 
         profiles.sort_by(|a, b| {
             b.is_active
@@ -297,8 +310,7 @@ impl WifiBackend for WindowsBackend {
             }
         }
         let cleanup_res = remove_temp_dir_strict(&tmp, true);
-        res?;
-        cleanup_res?;
+        combine_op_and_cleanup(res, cleanup_res)?;
         Ok(key)
     }
 
@@ -388,5 +400,16 @@ mod tests {
 "#;
         let profile = parse_windows_profile_xml(xml, None).unwrap();
         assert_eq!(profile.ssid, "Net &lt; 1");
+    }
+
+    #[test]
+    fn combines_netsh_and_cleanup_errors() {
+        let err = combine_op_and_cleanup::<()>(
+            Err("netsh failed".into()),
+            Err("cannot delete temp".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("netsh failed"));
+        assert!(err.contains("cannot delete temp"));
     }
 }

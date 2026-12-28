@@ -111,6 +111,48 @@ fn split_plist_dict(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Finds the slice immediately following `<key>{key_name}</key>` ONLY at nesting depth 0
+/// inside a `<dict>` body (ignoring keys inside nested `<dict>` or `<array>` elements).
+fn find_top_level_plist_value<'a>(dict_body: &'a str, key_name: &str) -> Option<&'a str> {
+    let target = format!("<key>{key_name}</key>");
+    let mut depth = 0usize;
+    let mut pos = 0usize;
+
+    while pos < dict_body.len() {
+        let tail = &dict_body[pos..];
+        let Some(lt) = tail.find('<') else {
+            break;
+        };
+        let tag_start = pos + lt;
+        let rest = &dict_body[tag_start..];
+
+        if depth == 0
+            && let Some(after) = rest.strip_prefix(&target)
+        {
+            return Some(after.trim_start());
+        }
+
+        if rest.starts_with("<dict>") {
+            depth += 1;
+            pos = tag_start + "<dict>".len();
+        } else if rest.starts_with("</dict>") {
+            depth = depth.saturating_sub(1);
+            pos = tag_start + "</dict>".len();
+        } else if rest.starts_with("<array>") {
+            depth += 1;
+            pos = tag_start + "<array>".len();
+        } else if rest.starts_with("</array>") {
+            depth = depth.saturating_sub(1);
+            pos = tag_start + "</array>".len();
+        } else if let Some(gt) = rest.find('>') {
+            pos = tag_start + gt + 1;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 /// Parses XML output of `plutil -convert xml1 -o - /Library/Preferences/com.apple.wifi.known-networks.plist`
 /// to extract per-SSID `AutoJoinDisabled` and `SecurityType` when readable.
 pub fn parse_macos_known_networks_plist(xml: &str) -> HashMap<String, MacosKnownNetworkMeta> {
@@ -143,30 +185,26 @@ pub fn parse_macos_known_networks_plist(xml: &str) -> HashMap<String, MacosKnown
             continue;
         };
 
-        let autoconnect = if let Some(aj_idx) = section.find("<key>AutoJoinDisabled</key>") {
-            let val_part = section[aj_idx + "<key>AutoJoinDisabled</key>".len()..].trim_start();
-            if val_part.starts_with("<true/>") {
-                Some(false)
-            } else if val_part.starts_with("<false/>") {
+        let autoconnect =
+            if let Some(val_part) = find_top_level_plist_value(section, "AutoJoinDisabled") {
+                if val_part.starts_with("<true/>") {
+                    Some(false)
+                } else if val_part.starts_with("<false/>") {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                // In macOS known-networks.plist, absence of AutoJoinDisabled means Auto-Join is enabled.
                 Some(true)
-            } else {
-                None
-            }
-        } else {
-            // In macOS known-networks.plist, absence of AutoJoinDisabled means Auto-Join is enabled.
-            Some(true)
-        };
+            };
 
-        let security = if let Some(sec_idx) = section.find("<key>SecurityType</key>") {
-            let val_part = &section[sec_idx + "<key>SecurityType</key>".len()..];
-            if let Some(s_start) = val_part.find("<string>") {
-                let s_rest = &val_part[s_start + "<string>".len()..];
-                s_rest
-                    .find("</string>")
-                    .map(|s_end| parse_macos_security_type(&s_rest[..s_end]))
-            } else {
-                None
-            }
+        let security = if let Some(val_part) = find_top_level_plist_value(section, "SecurityType")
+            && let Some(s_rest) = val_part.strip_prefix("<string>")
+        {
+            s_rest
+                .find("</string>")
+                .map(|s_end| parse_macos_security_type(&s_rest[..s_end]))
         } else {
             None
         };
@@ -446,5 +484,32 @@ Preferred networks on en0:
         assert_eq!(meta["EmptyNet"].security, None);
         assert_eq!(meta["RealNet"].autoconnect, Some(false));
         assert_eq!(meta["RealNet"].security, Some(SecurityType::Wpa3));
+    }
+
+    #[test]
+    fn nested_dict_keys_do_not_override_top_level_network_metadata() {
+        let xml = r#"
+<plist version="1.0">
+<dict>
+    <key>wifi.network.ssid.Studio5G</key>
+    <dict>
+        <key>NestedMeta</key>
+        <dict>
+            <key>SecurityType</key>
+            <string>Open</string>
+            <key>AutoJoinDisabled</key>
+            <true/>
+        </dict>
+        <key>SecurityType</key>
+        <string>WPA3 Personal</string>
+        <key>AutoJoinDisabled</key>
+        <false/>
+    </dict>
+</dict>
+</plist>
+"#;
+        let meta = parse_macos_known_networks_plist(xml);
+        assert_eq!(meta["Studio5G"].security, Some(SecurityType::Wpa3));
+        assert_eq!(meta["Studio5G"].autoconnect, Some(true));
     }
 }
