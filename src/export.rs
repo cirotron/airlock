@@ -1,6 +1,7 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{GrayImage, ImageFormat, Luma};
 use qrcode::{Color, QrCode};
@@ -111,9 +112,13 @@ pub fn format_export(profiles: &[WifiProfile], format: ExportFormat) -> Result<S
                     (_, PasswordState::Error(e)) => format!("(ERROR al leer clave: {e})"),
                     _ => "(clave no cargada)".to_string(),
                 };
-                let qr_display = p
-                    .qr_payload()
-                    .unwrap_or_else(|| "(no disponible sin clave)".to_string());
+                let qr_display = match p.qr_payload() {
+                    Some(qr) => qr,
+                    None if p.security == SecurityType::Enterprise => {
+                        "(no disponible para redes 802.1X)".to_string()
+                    }
+                    None => "(no disponible sin clave)".to_string(),
+                };
                 out.push_str(&format!(
                     "SSID: {}\nSeguridad: {}\nAuto-Connect: {}\nContraseña: {}\nQR: {}\n",
                     p.ssid,
@@ -128,10 +133,39 @@ pub fn format_export(profiles: &[WifiProfile], format: ExportFormat) -> Result<S
     }
 }
 
-/// Writes sensitive bytes with restrictive owner-only permissions (`0600`) on Unix.
+fn sibling_temp_path(dest: &Path) -> Result<PathBuf, String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export");
+    Ok(parent.join(format!(".{file_name}.airlock-tmp-{pid}-{nanos}")))
+}
+
+/// Atomically writes sensitive bytes with restrictive owner-only permissions (`0600`) on Unix,
+/// refusing to follow or overwrite symbolic links and never truncating the destination before
+/// the full write succeeds.
 pub fn write_restricted_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Por seguridad no se permite sobrescribir el enlace simbólico {}",
+            path.display()
+        ));
+    }
+
+    let tmp_path = sibling_temp_path(path)?;
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
 
     #[cfg(unix)]
     {
@@ -140,18 +174,51 @@ pub fn write_restricted_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 
     let mut file = opts
-        .open(path)
-        .map_err(|e| format!("Error al abrir archivo para escritura: {e}"))?;
+        .open(&tmp_path)
+        .map_err(|e| format!("Error al crear archivo temporal: {e}"))?;
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Error al escribir archivo: {e}"));
+    }
+    drop(file);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("No se pudieron establecer permisos 0600 en el archivo: {e}"))?;
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "No se pudieron establecer permisos 0600 en el archivo: {e}"
+            ));
+        }
     }
 
-    file.write_all(bytes)
-        .map_err(|e| format!("Error al escribir archivo: {e}"))
+    // Re-check symlink right before rename.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Por seguridad no se permite sobrescribir el enlace simbólico {}",
+            path.display()
+        ));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() && fs::remove_file(path).is_ok() && fs::rename(&tmp_path, path).is_ok()
+            {
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Error al mover archivo exportado a destino: {e}"));
+    }
+
+    Ok(())
 }
 
 /// Writes exported plaintext credentials with restrictive owner-only permissions (`0600`) on Unix.
@@ -252,5 +319,25 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let _ = std::fs::remove_file(&path);
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_restricted_bytes_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+        let target =
+            std::env::temp_dir().join(format!("airlock_sym_target_{}.txt", std::process::id()));
+        let link =
+            std::env::temp_dir().join(format!("airlock_sym_link_{}.txt", std::process::id()));
+        fs::write(&target, "original").unwrap();
+        let _ = fs::remove_file(&link);
+        symlink(&target, &link).unwrap();
+
+        let res = write_restricted_bytes(&link, b"overwritten");
+        assert!(res.is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
     }
 }

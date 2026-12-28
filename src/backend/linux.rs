@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use std::process::Command;
-
-use crate::backend::WifiBackend;
+use crate::backend::{
+    DEFAULT_CMD_TIMEOUT, INTERACTIVE_CMD_TIMEOUT, WifiBackend, run_command_with_timeout,
+};
 use crate::model::{PasswordState, SecurityType, WifiProfile};
 
 pub struct LinuxBackend;
@@ -30,10 +30,13 @@ pub fn split_nmcli_terse(line: &str) -> Vec<String> {
     fields
 }
 
+/// Maps NetworkManager `802-11-wireless-security.key-mgmt`.
+/// Note: in NetworkManager, an open network has NO `802-11-wireless-security` setting (`""`),
+/// whereas `key-mgmt=none` indicates static WEP.
 pub fn parse_key_mgmt(raw: &str) -> SecurityType {
     match raw.trim().to_lowercase().as_str() {
-        "" | "none" => SecurityType::Open,
-        "ieee8021x" | "wep" => SecurityType::Wep,
+        "" => SecurityType::Open,
+        "none" | "ieee8021x" | "wep" => SecurityType::Wep,
         "wpa-psk" | "wpa-none" => SecurityType::Wpa,
         "sae" => SecurityType::Wpa3,
         "wpa-eap" | "wpa-eap-suite-b-192" => SecurityType::Enterprise,
@@ -73,35 +76,44 @@ pub fn parse_nmcli_list(output: &str) -> Vec<WifiProfile> {
     profiles
 }
 
-/// Parses `nmcli -e no -s -g psk,wep-key0` output preserving leading/trailing spaces in passwords.
+/// Parses `nmcli -e no -s -g psk,wep-tx-keyidx,wep-key0,wep-key1,wep-key2,wep-key3` output,
+/// preserving leading/trailing spaces in passwords and honoring `wep-tx-keyidx` (0..=3).
 pub fn parse_nmcli_password_output(output: &str) -> Option<String> {
-    for line in output.split('\n') {
-        let pass = line.strip_suffix('\r').unwrap_or(line);
-        if !pass.is_empty() {
-            return Some(pass.to_string());
-        }
+    let lines: Vec<&str> = output
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+
+    if let Some(psk) = lines.first().copied()
+        && !psk.is_empty()
+    {
+        return Some(psk.to_string());
     }
-    None
+
+    let tx_idx = lines
+        .get(1)
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&i| i < 4)
+        .unwrap_or(0);
+
+    let wep_keys: Vec<&str> = (0..4)
+        .map(|i| lines.get(2 + i).copied().unwrap_or(""))
+        .collect();
+
+    if let Some(&active_wep) = wep_keys.get(tx_idx)
+        && !active_wep.is_empty()
+    {
+        return Some(active_wep.to_string());
+    }
+
+    wep_keys
+        .into_iter()
+        .find(|k| !k.is_empty())
+        .map(ToString::to_string)
 }
 
 fn run_nmcli(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("nmcli")
-        .args(args)
-        .output()
-        .map_err(|e| format!("No se pudo ejecutar nmcli: {e}"))?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        Err(if detail.is_empty() {
-            format!("nmcli falló con código {:?}", output.status.code())
-        } else {
-            detail
-        })
-    }
+    run_command_with_timeout("nmcli", args, None, DEFAULT_CMD_TIMEOUT)
 }
 
 fn fetch_profile_metadata(uuid: &str) -> (Option<String>, SecurityType) {
@@ -168,7 +180,7 @@ impl WifiBackend for LinuxBackend {
             "no",
             "-s",
             "-g",
-            "802-11-wireless-security.psk,802-11-wireless-security.wep-key0",
+            "802-11-wireless-security.psk,802-11-wireless-security.wep-tx-keyidx,802-11-wireless-security.wep-key0,802-11-wireless-security.wep-key1,802-11-wireless-security.wep-key2,802-11-wireless-security.wep-key3",
             "connection",
             "show",
             "uuid",
@@ -196,7 +208,12 @@ impl WifiBackend for LinuxBackend {
     }
 
     fn connect(&self, id: &str, _ssid: &str) -> Result<(), String> {
-        run_nmcli(&["connection", "up", "uuid", id])?;
+        run_command_with_timeout(
+            "nmcli",
+            &["connection", "up", "uuid", id],
+            None,
+            INTERACTIVE_CMD_TIMEOUT,
+        )?;
         Ok(())
     }
 
@@ -227,6 +244,16 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_open_from_static_wep_key_mgmt_none() {
+        assert_eq!(parse_key_mgmt(""), SecurityType::Open);
+        assert_eq!(parse_key_mgmt("none"), SecurityType::Wep);
+        assert_eq!(parse_key_mgmt("ieee8021x"), SecurityType::Wep);
+        assert_eq!(parse_key_mgmt("wpa-psk"), SecurityType::Wpa);
+        assert_eq!(parse_key_mgmt("sae"), SecurityType::Wpa3);
+        assert_eq!(parse_key_mgmt("wpa-eap"), SecurityType::Enterprise);
+    }
+
+    #[test]
     fn parses_nmcli_wifi_profiles_only() {
         let sample = "\
 d4735e4b:802-3-ethernet:yes:yes:netplan-enp0s31f6
@@ -244,15 +271,16 @@ dd31389b:802-11-wireless:yes:no:Loco5AC\\:9C05D69A8B58
     }
 
     #[test]
-    fn preserves_spaces_and_special_chars_in_nmcli_password() {
+    fn preserves_spaces_and_selects_active_wep_slot() {
         assert_eq!(
-            parse_nmcli_password_output("  pass:with\\spaces  \n\n"),
+            parse_nmcli_password_output("  pass:with\\spaces  \n0\n\n\n\n\n"),
             Some("  pass:with\\spaces  ".to_string())
         );
+        // Empty PSK, wep-tx-keyidx = 2 -> selects wep-key2
         assert_eq!(
-            parse_nmcli_password_output("\nwepkey123\n"),
-            Some("wepkey123".to_string())
+            parse_nmcli_password_output("\n2\nkey0\nkey1\nkey2_active\nkey3\n"),
+            Some("key2_active".to_string())
         );
-        assert_eq!(parse_nmcli_password_output("\n\n"), None);
+        assert_eq!(parse_nmcli_password_output("\n0\n\n\n\n\n"), None);
     }
 }

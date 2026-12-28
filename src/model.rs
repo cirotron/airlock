@@ -24,14 +24,13 @@ impl SecurityType {
     }
 
     /// Standard ZXing Wi-Fi QR `T:` field value.
-    pub fn qr_auth_type(&self) -> &'static str {
+    /// Returns `None` for 802.1X/Enterprise networks which cannot be encoded as personal WPA QR.
+    pub fn qr_auth_type(&self) -> Option<&'static str> {
         match self {
-            SecurityType::Open => "nopass",
-            SecurityType::Wep => "WEP",
-            SecurityType::Wpa
-            | SecurityType::Wpa3
-            | SecurityType::Enterprise
-            | SecurityType::Unknown(_) => "WPA",
+            SecurityType::Open => Some("nopass"),
+            SecurityType::Wep => Some("WEP"),
+            SecurityType::Wpa | SecurityType::Wpa3 | SecurityType::Unknown(_) => Some("WPA"),
+            SecurityType::Enterprise => None,
         }
     }
 }
@@ -56,9 +55,12 @@ pub struct WifiProfile {
 }
 
 impl WifiProfile {
-    /// Returns a standard `WIFI:` QR payload, or `None` if this is a protected network
-    /// whose password has not been loaded or failed to read.
+    /// Returns a standard `WIFI:` QR payload, or `None` if this is an Enterprise network
+    /// or a protected network whose password has not been loaded or failed to read.
     pub fn qr_payload(&self) -> Option<String> {
+        if self.security == SecurityType::Enterprise {
+            return None;
+        }
         let pass = match &self.password {
             PasswordState::Loaded(Some(p)) => Some(p.as_str()),
             PasswordState::Loaded(None) => None,
@@ -91,24 +93,22 @@ pub fn escape_wifi_qr(input: &str) -> String {
 
 /// Builds a standard `WIFI:T:...;S:...;P:...;;` payload readable by iOS and Android cameras.
 ///
-/// Returns `None` for protected networks when no password is available so we never emit
-/// a misleading `WIFI:T:nopass` QR code for a WPA/WEP network.
+/// Returns `None` for Enterprise (802.1X) networks and for protected networks when no password
+/// is available so we never emit a misleading `WIFI:T:nopass` or broken WPA-personal QR code.
 pub fn wifi_qr_payload(
     ssid: &str,
     security: &SecurityType,
     password: Option<&str>,
 ) -> Option<String> {
+    let auth = security.qr_auth_type()?;
     let esc_ssid = escape_wifi_qr(ssid);
     match security {
         SecurityType::Open => Some(format!("WIFI:T:nopass;S:{esc_ssid};;")),
         _ => match password {
-            Some(p) if !p.is_empty() => {
-                let auth = security.qr_auth_type();
-                Some(format!(
-                    "WIFI:T:{auth};S:{esc_ssid};P:{};;",
-                    escape_wifi_qr(p)
-                ))
-            }
+            Some(p) if !p.is_empty() => Some(format!(
+                "WIFI:T:{auth};S:{esc_ssid};P:{};;",
+                escape_wifi_qr(p)
+            )),
             _ => None,
         },
     }
@@ -136,10 +136,14 @@ mod tests {
     }
 
     #[test]
-    fn returns_none_for_protected_network_without_password() {
+    fn returns_none_for_protected_or_enterprise_networks() {
         assert_eq!(wifi_qr_payload("Test", &SecurityType::Wpa, None), None);
         assert_eq!(wifi_qr_payload("Test", &SecurityType::Wpa3, Some("")), None);
         assert_eq!(wifi_qr_payload("Test", &SecurityType::Wep, None), None);
+        assert_eq!(
+            wifi_qr_payload("CorpWiFi", &SecurityType::Enterprise, Some("secret")),
+            None
+        );
     }
 
     #[test]

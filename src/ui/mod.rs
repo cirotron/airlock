@@ -477,6 +477,28 @@ impl AirlockApp {
             return;
         };
         match &profile.password {
+            // For protected networks, treat Loaded(None) / empty as retryable so transient
+            // missing-password responses are not permanently cached until a manual refresh.
+            PasswordState::Loaded(None) if profile.security != SecurityType::Open => {
+                profile.password = PasswordState::Loading;
+                self.busy_ids.insert(id.to_string());
+                let _ = self.cmd_tx.send(WorkerCmd::FetchPassword {
+                    id: id.to_string(),
+                    ssid: ssid.to_string(),
+                    intent,
+                });
+            }
+            PasswordState::Loaded(Some(p))
+                if p.is_empty() && profile.security != SecurityType::Open =>
+            {
+                profile.password = PasswordState::Loading;
+                self.busy_ids.insert(id.to_string());
+                let _ = self.cmd_tx.send(WorkerCmd::FetchPassword {
+                    id: id.to_string(),
+                    ssid: ssid.to_string(),
+                    intent,
+                });
+            }
             PasswordState::Loaded(pass_opt) => match intent {
                 PasswordIntent::Reveal => {
                     if !self.revealed_ids.remove(id) {
@@ -587,7 +609,9 @@ impl AirlockApp {
                                     .color(ACCENT_AMBER),
                             )
                             .stroke(Stroke::new(1.0, ACCENT_AMBER.gamma_multiply(0.45)));
-                            if ui.add_enabled(!self.bulk_busy, btn).clicked() {
+                            let can_bulk_disable =
+                                !self.bulk_busy && !self.loading_list && self.busy_ids.is_empty();
+                            if ui.add_enabled(can_bulk_disable, btn).clicked() {
                                 let targets: Vec<(String, String)> = self
                                     .profiles
                                     .iter()
@@ -714,11 +738,12 @@ impl AirlockApp {
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("No se puede generar el código QR sin la contraseña de esta red protegida.")
-                                        .color(ACCENT_DANGER)
-                                        .size(12.5),
-                                );
+                                let msg = if profile.security == SecurityType::Enterprise {
+                                    "Las redes empresariales (802.1X) no son compatibles con el formato QR Wi-Fi estándar."
+                                } else {
+                                    "No se puede generar el código QR sin la contraseña de esta red protegida."
+                                };
+                                ui.label(RichText::new(msg).color(ACCENT_DANGER).size(12.5));
                             });
                     }
 

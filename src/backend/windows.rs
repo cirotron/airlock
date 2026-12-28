@@ -2,13 +2,20 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::backend::WifiBackend;
+use crate::backend::{
+    DEFAULT_CMD_TIMEOUT, INTERACTIVE_CMD_TIMEOUT, WifiBackend, run_command_with_timeout,
+};
 use crate::model::{PasswordState, SecurityType, WifiProfile};
 
 pub struct WindowsBackend;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsActiveInterface {
+    pub profile: Option<String>,
+    pub ssid: Option<String>,
+}
 
 fn unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
     let nanos = SystemTime::now()
@@ -81,7 +88,12 @@ fn extract_xml_tag_trimmed(xml: &str, tag: &str) -> Option<String> {
     extract_xml_tag_raw(xml, tag).map(|s| s.trim().to_string())
 }
 
-pub fn parse_windows_auth(auth: &str) -> SecurityType {
+/// Maps Windows WLAN XML `<authentication>` + `<encryption>` to [`SecurityType`].
+/// Note: Open-system WEP uses `<authentication>open</authentication>` with `<encryption>WEP</encryption>`.
+pub fn parse_windows_security(auth: &str, encryption: Option<&str>) -> SecurityType {
+    if encryption.is_some_and(|e| e.trim().eq_ignore_ascii_case("wep")) {
+        return SecurityType::Wep;
+    }
     match auth.trim().to_ascii_lowercase().as_str() {
         "open" => SecurityType::Open,
         "shared" | "wep" => SecurityType::Wep,
@@ -93,7 +105,10 @@ pub fn parse_windows_auth(auth: &str) -> SecurityType {
     }
 }
 
-pub fn parse_windows_profile_xml(xml: &str, active_ssid: Option<&str>) -> Option<WifiProfile> {
+pub fn parse_windows_profile_xml(
+    xml: &str,
+    active: Option<&WindowsActiveInterface>,
+) -> Option<WifiProfile> {
     let profile_name = extract_xml_tag_raw(xml, "name")?;
     let ssid = extract_xml_tag_slice(xml, "SSID")
         .and_then(|ssid_block| extract_xml_tag_raw(ssid_block, "name"))
@@ -103,12 +118,22 @@ pub fn parse_windows_profile_xml(xml: &str, active_ssid: Option<&str>) -> Option
         .map(|m| m.eq_ignore_ascii_case("auto"))
         .unwrap_or(false);
 
+    let encryption = extract_xml_tag_trimmed(xml, "encryption");
     let security = extract_xml_tag_trimmed(xml, "authentication")
-        .map(|a| parse_windows_auth(&a))
+        .map(|a| parse_windows_security(&a, encryption.as_deref()))
         .unwrap_or(SecurityType::Unknown(String::new()));
 
-    let is_active = active_ssid
-        .map(|a| a == ssid || a == profile_name)
+    // Match by Profile name when available, otherwise by SSID only (never cross-compare profile_name == ssid).
+    let is_active = active
+        .map(|a| {
+            if let Some(active_profile) = &a.profile {
+                active_profile == &profile_name
+            } else if let Some(active_ssid) = &a.ssid {
+                active_ssid == &ssid
+            } else {
+                false
+            }
+        })
         .unwrap_or(false);
 
     let password = if security == SecurityType::Open {
@@ -137,52 +162,71 @@ pub fn parse_windows_key_material(xml: &str) -> Option<String> {
     extract_xml_tag_raw(xml, "keyMaterial").filter(|s| !s.is_empty())
 }
 
-pub fn parse_windows_active_ssid(output: &str) -> Option<String> {
+pub fn parse_windows_active_interface(output: &str) -> WindowsActiveInterface {
+    let mut info = WindowsActiveInterface::default();
     for line in output.lines() {
         let trimmed = line.trim();
-        if trimmed.to_ascii_uppercase().starts_with("SSID")
-            && !trimmed.to_ascii_uppercase().starts_with("BSSID")
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("SSID")
+            && !upper.starts_with("BSSID")
             && let Some((_, val)) = trimmed.split_once(':')
         {
             let ssid = val.trim();
-            if !ssid.is_empty() {
-                return Some(ssid.to_string());
+            if !ssid.is_empty() && info.ssid.is_none() {
+                info.ssid = Some(ssid.to_string());
+            }
+        } else if (upper.starts_with("PROFILE") || upper.starts_with("PERFIL"))
+            && let Some((_, val)) = trimmed.split_once(':')
+        {
+            let profile = val.trim();
+            if !profile.is_empty() && info.profile.is_none() {
+                info.profile = Some(profile.to_string());
             }
         }
     }
-    None
+    info
 }
 
 fn remove_temp_dir_strict(dir: &Path, scrub_files: bool) -> Result<(), String> {
-    let mut scrub_error: Option<String> = None;
+    let mut scrub_errors: Vec<String> = Vec::new();
     if scrub_files {
         match fs::read_dir(dir) {
             Ok(entries) => {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        match fs::metadata(&path) {
-                            Ok(meta) => {
-                                let zeros = vec![0u8; meta.len() as usize];
-                                if let Err(e) = fs::write(&path, zeros) {
-                                    scrub_error = Some(format!(
-                                        "No se pudo sobrescribir el archivo temporal {}: {e}",
-                                        path.display()
-                                    ));
+                for entry_res in entries {
+                    match entry_res {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            if path.is_file() {
+                                match fs::metadata(&path) {
+                                    Ok(meta) => {
+                                        let zeros = vec![0u8; meta.len() as usize];
+                                        if let Err(e) = fs::write(&path, zeros) {
+                                            scrub_errors.push(format!(
+                                                "No se pudo sobrescribir {}: {e}",
+                                                path.display()
+                                            ));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        scrub_errors.push(format!(
+                                            "No se pudo leer metadata de {}: {e}",
+                                            path.display()
+                                        ));
+                                    }
                                 }
                             }
-                            Err(e) => {
-                                scrub_error = Some(format!(
-                                    "No se pudo leer metadata del archivo temporal {}: {e}",
-                                    path.display()
-                                ));
-                            }
+                        }
+                        Err(e) => {
+                            scrub_errors.push(format!(
+                                "Error al enumerar archivos temporales en {}: {e}",
+                                dir.display()
+                            ));
                         }
                     }
                 }
             }
             Err(e) => {
-                scrub_error = Some(format!(
+                scrub_errors.push(format!(
                     "No se pudo listar el directorio temporal {} para sobrescribirlo: {e}",
                     dir.display()
                 ));
@@ -197,16 +241,12 @@ fn remove_temp_dir_strict(dir: &Path, scrub_files: bool) -> Result<(), String> {
         )
     });
 
-    if let Err(rm_err) = remove_res {
-        return Err(match scrub_error {
-            Some(sc_err) => format!("{sc_err}; {rm_err}"),
-            None => rm_err,
-        });
+    match (scrub_errors.is_empty(), remove_res) {
+        (true, Ok(())) => Ok(()),
+        (false, Ok(())) => Err(scrub_errors.join("; ")),
+        (true, Err(rm_err)) => Err(rm_err),
+        (false, Err(rm_err)) => Err(format!("{}; {rm_err}", scrub_errors.join("; "))),
     }
-    if let Some(sc_err) = scrub_error {
-        return Err(sc_err);
-    }
-    Ok(())
 }
 
 fn combine_op_and_cleanup<T>(
@@ -224,23 +264,7 @@ fn combine_op_and_cleanup<T>(
 }
 
 fn run_netsh(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("netsh")
-        .args(args)
-        .output()
-        .map_err(|e| format!("No se pudo ejecutar netsh: {e}"))?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        Err(if detail.is_empty() {
-            format!("netsh falló con código {:?}", output.status.code())
-        } else {
-            detail
-        })
-    }
+    run_command_with_timeout("netsh", args, None, DEFAULT_CMD_TIMEOUT)
 }
 
 impl WifiBackend for WindowsBackend {
@@ -249,30 +273,61 @@ impl WifiBackend for WindowsBackend {
     }
 
     fn list_profiles(&self) -> Result<Vec<WifiProfile>, String> {
-        let active_ssid = run_netsh(&["wlan", "show", "interfaces"])
+        let active = run_netsh(&["wlan", "show", "interfaces"])
             .ok()
-            .and_then(|out| parse_windows_active_ssid(&out));
+            .map(|out| parse_windows_active_interface(&out));
 
         let tmp = unique_temp_dir("list")?;
         let folder_arg = format!("folder={}", tmp.display());
         let res = run_netsh(&["wlan", "export", "profile", &folder_arg]);
 
         let mut profiles = Vec::new();
-        if res.is_ok()
-            && let Ok(entries) = fs::read_dir(&tmp)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("xml")
-                    && let Ok(xml) = fs::read_to_string(&path)
-                    && let Some(p) = parse_windows_profile_xml(&xml, active_ssid.as_deref())
-                {
-                    profiles.push(p);
+        let mut parse_errors: Vec<String> = Vec::new();
+        if res.is_ok() {
+            match fs::read_dir(&tmp) {
+                Ok(entries) => {
+                    for entry_res in entries {
+                        match entry_res {
+                            Ok(entry) => {
+                                let path = entry.path();
+                                if path.extension().and_then(|e| e.to_str()) == Some("xml") {
+                                    match fs::read_to_string(&path) {
+                                        Ok(xml) => {
+                                            match parse_windows_profile_xml(&xml, active.as_ref()) {
+                                                Some(p) => profiles.push(p),
+                                                None => parse_errors.push(format!(
+                                                    "No se pudo interpretar el perfil XML {}",
+                                                    path.display()
+                                                )),
+                                            }
+                                        }
+                                        Err(e) => parse_errors.push(format!(
+                                            "No se pudo leer {}: {e}",
+                                            path.display()
+                                        )),
+                                    }
+                                }
+                            }
+                            Err(e) => parse_errors.push(format!("Error al enumerar XML: {e}")),
+                        }
+                    }
                 }
+                Err(e) => parse_errors.push(format!(
+                    "No se pudo leer el directorio temporal {}: {e}",
+                    tmp.display()
+                )),
             }
         }
+
         let cleanup_res = remove_temp_dir_strict(&tmp, false);
-        combine_op_and_cleanup(res, cleanup_res)?;
+        let op_res = res.and_then(|_| {
+            if parse_errors.is_empty() {
+                Ok(())
+            } else {
+                Err(parse_errors.join("; "))
+            }
+        });
+        combine_op_and_cleanup(op_res, cleanup_res)?;
 
         profiles.sort_by(|a, b| {
             b.is_active
@@ -296,21 +351,46 @@ impl WifiBackend for WindowsBackend {
         ]);
 
         let mut key = None;
-        if res.is_ok()
-            && let Ok(entries) = fs::read_dir(&tmp)
-        {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("xml")
-                    && let Ok(xml) = fs::read_to_string(&path)
-                {
-                    key = parse_windows_key_material(&xml);
-                    break;
+        let mut read_err: Option<String> = None;
+        if res.is_ok() {
+            match fs::read_dir(&tmp) {
+                Ok(entries) => {
+                    for entry_res in entries {
+                        match entry_res {
+                            Ok(entry) => {
+                                let path = entry.path();
+                                if path.extension().and_then(|e| e.to_str()) == Some("xml") {
+                                    match fs::read_to_string(&path) {
+                                        Ok(xml) => {
+                                            key = parse_windows_key_material(&xml);
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            read_err =
+                                                Some(format!("No se pudo leer XML de clave: {e}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                read_err = Some(format!("Error al enumerar XML de clave: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    read_err = Some(format!("No se pudo listar directorio temporal: {e}"));
                 }
             }
         }
         let cleanup_res = remove_temp_dir_strict(&tmp, true);
-        combine_op_and_cleanup(res, cleanup_res)?;
+        let op_res = res.and(match read_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        });
+        combine_op_and_cleanup(op_res, cleanup_res)?;
         Ok(key)
     }
 
@@ -333,11 +413,30 @@ impl WifiBackend for WindowsBackend {
 
     fn connect(&self, id: &str, _ssid: &str) -> Result<(), String> {
         let name_arg = format!("name={id}");
-        run_netsh(&["wlan", "connect", &name_arg])?;
+        run_command_with_timeout(
+            "netsh",
+            &["wlan", "connect", &name_arg],
+            None,
+            INTERACTIVE_CMD_TIMEOUT,
+        )?;
         Ok(())
     }
 
-    fn disconnect(&self, _id: &str, _ssid: &str) -> Result<(), String> {
+    fn disconnect(&self, id: &str, ssid: &str) -> Result<(), String> {
+        let iface_out = run_netsh(&["wlan", "show", "interfaces"])?;
+        let active = parse_windows_active_interface(&iface_out);
+        let matches = if let Some(active_profile) = &active.profile {
+            active_profile == id
+        } else if let Some(active_ssid) = &active.ssid {
+            active_ssid == ssid
+        } else {
+            false
+        };
+        if !matches {
+            return Err(format!(
+                "La red «{ssid}» ya no es la conexión activa en Windows; no se desconectó otra red."
+            ));
+        }
         run_netsh(&["wlan", "disconnect"])?;
         Ok(())
     }
@@ -363,6 +462,7 @@ mod tests {
         <security>
             <authEncryption>
                 <authentication>WPA2PSK</authentication>
+                <encryption>AES</encryption>
             </authEncryption>
             <sharedKey>
                 <protected>false</protected>
@@ -372,7 +472,11 @@ mod tests {
     </MSM>
 </WLANProfile>
 "#;
-        let profile = parse_windows_profile_xml(xml, Some("Eventek & Co")).unwrap();
+        let active = WindowsActiveInterface {
+            profile: Some("Eventek & Co".into()),
+            ssid: Some("Eventek & Co".into()),
+        };
+        let profile = parse_windows_profile_xml(xml, Some(&active)).unwrap();
         assert_eq!(profile.ssid, "Eventek & Co");
         assert!(!profile.autoconnect);
         assert!(profile.is_active);
@@ -381,6 +485,47 @@ mod tests {
             parse_windows_key_material(xml),
             Some(" secret&lt;123>! ".to_string())
         );
+    }
+
+    #[test]
+    fn detects_open_auth_with_wep_encryption_as_wep() {
+        let xml = r#"
+<WLANProfile>
+    <name>OldWep</name>
+    <SSIDConfig><SSID><name>OldWep</name></SSID></SSIDConfig>
+    <connectionMode>manual</connectionMode>
+    <MSM>
+        <security>
+            <authEncryption>
+                <authentication>open</authentication>
+                <encryption>WEP</encryption>
+            </authEncryption>
+        </security>
+    </MSM>
+</WLANProfile>
+"#;
+        let profile = parse_windows_profile_xml(xml, None).unwrap();
+        assert_eq!(profile.security, SecurityType::Wep);
+        assert_eq!(profile.password, PasswordState::NotLoaded);
+    }
+
+    #[test]
+    fn active_matching_does_not_confuse_profile_name_with_ssid() {
+        let xml = r#"
+<WLANProfile>
+    <name>OtherNet</name>
+    <SSIDConfig><SSID><name>RealSSID</name></SSID></SSIDConfig>
+    <connectionMode>auto</connectionMode>
+    <MSM><security><authEncryption><authentication>open</authentication><encryption>none</encryption></authEncryption></security></MSM>
+</WLANProfile>
+"#;
+        // Active interface is connected to SSID "OtherNet" (profile "RealOtherProfile")
+        let active = WindowsActiveInterface {
+            profile: Some("RealOtherProfile".into()),
+            ssid: Some("OtherNet".into()),
+        };
+        let profile = parse_windows_profile_xml(xml, Some(&active)).unwrap();
+        assert!(!profile.is_active);
     }
 
     #[test]

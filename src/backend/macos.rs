@@ -1,9 +1,10 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::process::Command;
 
-use crate::backend::WifiBackend;
+use crate::backend::{
+    DEFAULT_CMD_TIMEOUT, INTERACTIVE_CMD_TIMEOUT, WifiBackend, run_command_with_timeout,
+};
 use crate::model::{PasswordState, SecurityType, WifiProfile};
 
 pub struct MacosBackend;
@@ -33,12 +34,18 @@ pub fn parse_macos_wifi_device(hardware_ports_output: &str) -> Option<String> {
     None
 }
 
+/// Parses `networksetup -listpreferredwirelessnetworks <dev>`.
+/// Only skips the first header line (`Preferred networks on ...`) so an SSID that happens
+/// to start with `"Preferred networks on"` is never discarded.
 pub fn parse_macos_preferred_networks(output: &str) -> Vec<String> {
     let mut ssids = Vec::new();
-    for line in output.lines() {
+    for (idx, line) in output.lines().enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
+        if idx == 0 && line.starts_with("Preferred networks on") {
+            continue;
+        }
         let stripped = line.strip_prefix('\t').unwrap_or(line);
-        if stripped.is_empty() || stripped.starts_with("Preferred networks on") {
+        if stripped.is_empty() {
             continue;
         }
         ssids.push(stripped.to_string());
@@ -79,6 +86,21 @@ pub fn parse_macos_security_type(raw: &str) -> SecurityType {
     } else {
         SecurityType::Unknown(raw.trim().to_string())
     }
+}
+
+/// Escapes special characters (`\`, `:`, spaces) for `PlistBuddy` key paths.
+pub fn escape_plistbuddy_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for ch in key.chars() {
+        match ch {
+            '\\' | ':' | ' ' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Extracts the body of a `<dict>...</dict>` starting at the beginning of `s`,
@@ -233,23 +255,7 @@ fn read_known_networks_metadata() -> HashMap<String, MacosKnownNetworkMeta> {
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| format!("No se pudo ejecutar {program}: {e}"))?;
-
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        Err(if detail.is_empty() {
-            format!("{program} falló con código {:?}", output.status.code())
-        } else {
-            detail
-        })
-    }
+    run_command_with_timeout(program, args, None, DEFAULT_CMD_TIMEOUT)
 }
 
 fn detect_wifi_device() -> Result<String, String> {
@@ -308,7 +314,7 @@ impl WifiBackend for MacosBackend {
     }
 
     fn get_password(&self, _id: &str, ssid: &str) -> Result<Option<String>, String> {
-        match run_cmd(
+        match run_command_with_timeout(
             "security",
             &[
                 "find-generic-password",
@@ -318,6 +324,8 @@ impl WifiBackend for MacosBackend {
                 ssid,
                 "-w",
             ],
+            None,
+            INTERACTIVE_CMD_TIMEOUT,
         ) {
             Ok(out) => {
                 // Strip only trailing newline characters, preserving leading/trailing spaces.
@@ -337,10 +345,11 @@ impl WifiBackend for MacosBackend {
         // On modern macOS, per-SSID Auto-Join is stored in com.apple.wifi.known-networks.plist
         // and requires administrator privileges or CoreWLAN entitlement.
         let val = if enabled { "true" } else { "false" };
-        let key_path = format!("wifi.network.ssid.{ssid}:AutoJoinDisabled");
+        let escaped_ssid = escape_plistbuddy_key(ssid);
+        let key_path = format!("wifi.network.ssid.{escaped_ssid}:AutoJoinDisabled");
         let disabled_val = if enabled { "false" } else { "true" };
 
-        let res = run_cmd(
+        let set_res = run_cmd(
             "/usr/libexec/PlistBuddy",
             &[
                 "-c",
@@ -348,7 +357,20 @@ impl WifiBackend for MacosBackend {
                 KNOWN_NETWORKS_PLIST,
             ],
         );
-        match res {
+        if set_res.is_ok() {
+            return Ok(());
+        }
+
+        // If AutoJoinDisabled did not exist yet in the network dict, create it with `Add`.
+        let add_res = run_cmd(
+            "/usr/libexec/PlistBuddy",
+            &[
+                "-c",
+                &format!("Add :{key_path} bool {disabled_val}"),
+                KNOWN_NETWORKS_PLIST,
+            ],
+        );
+        match add_res {
             Ok(_) => Ok(()),
             Err(_) => Err(format!(
                 "En macOS cambiar Auto-Join ({val}) por red requiere permisos de administrador en Ajustes del Sistema > Wi-Fi o ejecutar con sudo."
@@ -366,12 +388,39 @@ impl WifiBackend for MacosBackend {
     }
 
     fn connect(&self, _id: &str, ssid: &str) -> Result<(), String> {
-        let dev = detect_wifi_device()?;
-        if let Ok(Some(pass)) = self.get_password(ssid, ssid) {
-            run_cmd("networksetup", &["-setairportnetwork", &dev, ssid, &pass])?;
-        } else {
-            run_cmd("networksetup", &["-setairportnetwork", &dev, ssid])?;
-        }
+        // Connect via CoreWLAN (JXA) passing SSID and optional password over stdin (JSON)
+        // so the password is never exposed in process command-line arguments (`argv`).
+        let pass = self.get_password(ssid, ssid).ok().flatten();
+        let payload = serde_json::json!({
+            "ssid": ssid,
+            "password": pass,
+        })
+        .to_string();
+
+        let jxa = r#"
+ObjC.import('Foundation');
+ObjC.import('CoreWLAN');
+const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+const raw = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding));
+const cfg = JSON.parse(raw);
+const iface = $.CWWiFiClient.sharedWiFiClient.interface;
+if (!iface) { throw new Error('Sin interfaz Wi-Fi'); }
+const errRef = Ref();
+const nets = iface.scanForNetworksWithNameError(cfg.ssid, errRef);
+if (!nets || nets.count === 0) { throw new Error('Red no encontrada en el entorno: ' + cfg.ssid); }
+const target = nets.anyObject;
+const ok = iface.associateToNetworkPasswordError(target, cfg.password ? cfg.password : $(), errRef);
+if (!ok) {
+    const desc = errRef[0] ? ObjC.unwrap(errRef[0].localizedDescription) : 'error desconocido';
+    throw new Error('No se pudo conectar: ' + desc);
+}
+"#;
+        run_command_with_timeout(
+            "/usr/bin/osascript",
+            &["-l", "JavaScript", "-e", jxa],
+            Some(payload.as_bytes()),
+            INTERACTIVE_CMD_TIMEOUT,
+        )?;
         Ok(())
     }
 
@@ -415,15 +464,28 @@ Ethernet Address: aa:bb:cc:dd:ee:ff
     }
 
     #[test]
-    fn parses_macos_preferred_list() {
+    fn parses_macos_preferred_list_including_literal_prefix_ssid() {
         let sample = "\
 Preferred networks on en0:
 \tEventek4G
+\tPreferred networks on stage
 \tLoco5AC:9C05D69A8B58
 ";
         assert_eq!(
             parse_macos_preferred_networks(sample),
-            vec!["Eventek4G", "Loco5AC:9C05D69A8B58"]
+            vec![
+                "Eventek4G",
+                "Preferred networks on stage",
+                "Loco5AC:9C05D69A8B58"
+            ]
+        );
+    }
+
+    #[test]
+    fn escapes_plistbuddy_colons_and_spaces() {
+        assert_eq!(
+            escape_plistbuddy_key(r"Loco5AC:9C 05\x"),
+            r"Loco5AC\:9C\ 05\\x"
         );
     }
 
