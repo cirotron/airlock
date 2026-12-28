@@ -62,8 +62,8 @@ Podés bajar los binarios precompilados para **Linux**, **macOS** y **Windows** 
 ### Instalación rápida desde el paquete `.tar.gz` de Linux
 
 ```bash
-tar -xzf airlock-v0.1.1-linux-x86_64.tar.gz
-cd airlock-v0.1.1-linux-x86_64
+tar -xzf airlock-v0.1.2-linux-x86_64.tar.gz
+cd airlock-v0.1.2-linux-x86_64
 install -Dm755 airlock ~/.local/bin/airlock
 install -Dm644 airlock.png ~/.local/share/icons/hicolor/512x512/apps/airlock.png
 install -Dm644 airlock.desktop ~/.local/share/applications/airlock.desktop

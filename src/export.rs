@@ -1,8 +1,8 @@
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::Path;
 
-use image::{GrayImage, Luma};
+use image::{GrayImage, ImageFormat, Luma};
 use qrcode::{Color, QrCode};
 use serde::Serialize;
 
@@ -128,8 +128,8 @@ pub fn format_export(profiles: &[WifiProfile], format: ExportFormat) -> Result<S
     }
 }
 
-/// Writes exported plaintext credentials with restrictive owner-only permissions (`0600`) on Unix.
-pub fn write_restricted_file(path: &Path, content: &str) -> Result<(), String> {
+/// Writes sensitive bytes with restrictive owner-only permissions (`0600`) on Unix.
+pub fn write_restricted_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
 
@@ -150,8 +150,13 @@ pub fn write_restricted_file(path: &Path, content: &str) -> Result<(), String> {
             .map_err(|e| format!("No se pudieron establecer permisos 0600 en el archivo: {e}"))?;
     }
 
-    file.write_all(content.as_bytes())
+    file.write_all(bytes)
         .map_err(|e| format!("Error al escribir archivo: {e}"))
+}
+
+/// Writes exported plaintext credentials with restrictive owner-only permissions (`0600`) on Unix.
+pub fn write_restricted_file(path: &Path, content: &str) -> Result<(), String> {
+    write_restricted_bytes(path, content.as_bytes())
 }
 
 pub fn save_qr_png(payload: &str, path: &Path) -> Result<(), String> {
@@ -177,7 +182,10 @@ pub fn save_qr_png(payload: &str, path: &Path) -> Result<(), String> {
         }
     }
 
-    img.save(path)
+    let mut png_bytes = Cursor::new(Vec::new());
+    img.write_to(&mut png_bytes, ImageFormat::Png)
+        .map_err(|e| format!("No se pudo codificar PNG: {e}"))?;
+    write_restricted_bytes(path, png_bytes.get_ref())
         .map_err(|e| format!("No se pudo guardar PNG: {e}"))
 }
 
@@ -233,5 +241,16 @@ mod tests {
         assert!(txt.contains("Contraseña: (ERROR al leer clave: permission denied)"));
         assert!(txt.contains("QR: (no disponible sin clave)"));
         assert!(!txt.contains("WIFI:T:nopass;S:FailedNet"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_qr_png_sets_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("airlock_qr_test_{}.png", std::process::id()));
+        save_qr_png("WIFI:T:WPA;S:Test;P:secret;;", &path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o600);
     }
 }

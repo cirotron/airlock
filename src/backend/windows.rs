@@ -62,14 +62,19 @@ pub fn unescape_xml(input: &str) -> String {
     out
 }
 
-/// Extracts raw XML element content preserving leading/trailing spaces (needed for SSIDs & keys).
-fn extract_xml_tag_raw(xml: &str, tag: &str) -> Option<String> {
+/// Extracts the raw XML slice inside `<tag>...</tag>` without decoding entities.
+fn extract_xml_tag_slice<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();
     let rest = &xml[start..];
     let end = rest.find(&close)?;
-    Some(unescape_xml(&rest[..end]))
+    Some(&rest[..end])
+}
+
+/// Extracts raw XML element content decoding XML entities once and preserving leading/trailing spaces.
+fn extract_xml_tag_raw(xml: &str, tag: &str) -> Option<String> {
+    extract_xml_tag_slice(xml, tag).map(unescape_xml)
 }
 
 fn extract_xml_tag_trimmed(xml: &str, tag: &str) -> Option<String> {
@@ -90,8 +95,8 @@ pub fn parse_windows_auth(auth: &str) -> SecurityType {
 
 pub fn parse_windows_profile_xml(xml: &str, active_ssid: Option<&str>) -> Option<WifiProfile> {
     let profile_name = extract_xml_tag_raw(xml, "name")?;
-    let ssid = extract_xml_tag_raw(xml, "SSID")
-        .and_then(|ssid_block| extract_xml_tag_raw(&ssid_block, "name"))
+    let ssid = extract_xml_tag_slice(xml, "SSID")
+        .and_then(|ssid_block| extract_xml_tag_raw(ssid_block, "name"))
         .unwrap_or_else(|| profile_name.clone());
 
     let autoconnect = extract_xml_tag_trimmed(xml, "connectionMode")
@@ -149,23 +154,59 @@ pub fn parse_windows_active_ssid(output: &str) -> Option<String> {
 }
 
 fn remove_temp_dir_strict(dir: &Path, scrub_files: bool) -> Result<(), String> {
-    if scrub_files && let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file()
-                && let Ok(meta) = fs::metadata(&path)
-            {
-                let zeros = vec![0u8; meta.len() as usize];
-                let _ = fs::write(&path, zeros);
+    let mut scrub_error: Option<String> = None;
+    if scrub_files {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() {
+                        match fs::metadata(&path) {
+                            Ok(meta) => {
+                                let zeros = vec![0u8; meta.len() as usize];
+                                if let Err(e) = fs::write(&path, zeros) {
+                                    scrub_error = Some(format!(
+                                        "No se pudo sobrescribir el archivo temporal {}: {e}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                scrub_error = Some(format!(
+                                    "No se pudo leer metadata del archivo temporal {}: {e}",
+                                    path.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                scrub_error = Some(format!(
+                    "No se pudo listar el directorio temporal {} para sobrescribirlo: {e}",
+                    dir.display()
+                ));
             }
         }
     }
-    fs::remove_dir_all(dir).map_err(|e| {
+
+    let remove_res = fs::remove_dir_all(dir).map_err(|e| {
         format!(
             "No se pudo eliminar el directorio temporal {}: {e}",
             dir.display()
         )
-    })
+    });
+
+    if let Err(rm_err) = remove_res {
+        return Err(match scrub_error {
+            Some(sc_err) => format!("{sc_err}; {rm_err}"),
+            None => rm_err,
+        });
+    }
+    if let Some(sc_err) = scrub_error {
+        return Err(sc_err);
+    }
+    Ok(())
 }
 
 fn run_netsh(args: &[&str]) -> Result<String, String> {
@@ -333,5 +374,19 @@ mod tests {
     #[test]
     fn unescape_xml_does_not_double_decode() {
         assert_eq!(unescape_xml("&amp;lt;&amp;amp;&#65;&#x42;"), "&lt;&amp;AB");
+    }
+
+    #[test]
+    fn ssid_xml_entities_are_not_double_decoded() {
+        let xml = r#"
+<WLANProfile>
+    <name>Net &amp;lt; 1</name>
+    <SSIDConfig><SSID><name>Net &amp;lt; 1</name></SSID></SSIDConfig>
+    <connectionMode>auto</connectionMode>
+    <MSM><security><authEncryption><authentication>WPA2PSK</authentication></authEncryption></security></MSM>
+</WLANProfile>
+"#;
+        let profile = parse_windows_profile_xml(xml, None).unwrap();
+        assert_eq!(profile.ssid, "Net &lt; 1");
     }
 }

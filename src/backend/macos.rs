@@ -81,6 +81,36 @@ pub fn parse_macos_security_type(raw: &str) -> SecurityType {
     }
 }
 
+/// Extracts the body of a `<dict>...</dict>` starting at the beginning of `s`,
+/// respecting nested `<dict>` elements. Returns `(body, remainder_after_closing_dict)`.
+fn split_plist_dict(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix("<dict>")?;
+    let mut depth = 1usize;
+    let mut pos = 0usize;
+    while pos < rest.len() {
+        let tail = &rest[pos..];
+        let next_open = tail.find("<dict>");
+        let next_close = tail.find("</dict>");
+        match (next_open, next_close) {
+            (_, None) => return None,
+            (Some(o), Some(c)) if o < c => {
+                depth += 1;
+                pos += o + "<dict>".len();
+            }
+            (_, Some(c)) => {
+                depth -= 1;
+                if depth == 0 {
+                    let body = &rest[..pos + c];
+                    let after = &rest[pos + c + "</dict>".len()..];
+                    return Some((body, after));
+                }
+                pos += c + "</dict>".len();
+            }
+        }
+    }
+    None
+}
+
 /// Parses XML output of `plutil -convert xml1 -o - /Library/Preferences/com.apple.wifi.known-networks.plist`
 /// to extract per-SSID `AutoJoinDisabled` and `SecurityType` when readable.
 pub fn parse_macos_known_networks_plist(xml: &str) -> HashMap<String, MacosKnownNetworkMeta> {
@@ -94,18 +124,24 @@ pub fn parse_macos_known_networks_plist(xml: &str) -> HashMap<String, MacosKnown
             break;
         };
         let ssid = crate::backend::windows::unescape_xml(&after_marker[..end_key]);
-        let after_key = &after_marker[end_key + "</key>".len()..];
+        let after_key = after_marker[end_key + "</key>".len()..].trim_start();
 
-        let Some(dict_start) = after_key.find("<dict>") else {
+        if let Some(after_empty) = after_key.strip_prefix("<dict/>") {
+            map.insert(
+                ssid,
+                MacosKnownNetworkMeta {
+                    autoconnect: Some(true),
+                    security: None,
+                },
+            );
+            cursor = after_empty;
+            continue;
+        }
+
+        let Some((section, after_dict)) = split_plist_dict(after_key) else {
             cursor = after_key;
             continue;
         };
-        let dict_body_start = &after_key[dict_start + "<dict>".len()..];
-        // Limit scan to the next SSID entry or closing dict
-        let next_entry_bound = dict_body_start
-            .find(marker)
-            .unwrap_or(dict_body_start.len());
-        let section = &dict_body_start[..next_entry_bound];
 
         let autoconnect = if let Some(aj_idx) = section.find("<key>AutoJoinDisabled</key>") {
             let val_part = section[aj_idx + "<key>AutoJoinDisabled</key>".len()..].trim_start();
@@ -142,7 +178,7 @@ pub fn parse_macos_known_networks_plist(xml: &str) -> HashMap<String, MacosKnown
                 security,
             },
         );
-        cursor = &dict_body_start[next_entry_bound..];
+        cursor = after_dict;
     }
 
     map
@@ -386,5 +422,29 @@ Preferred networks on en0:
         assert_eq!(meta["Eventek4G"].security, Some(SecurityType::Wpa));
         assert_eq!(meta["Guest"].autoconnect, Some(true));
         assert_eq!(meta["Guest"].security, Some(SecurityType::Open));
+    }
+
+    #[test]
+    fn empty_dict_does_not_steal_next_network_metadata() {
+        let xml = r#"
+<plist version="1.0">
+<dict>
+    <key>wifi.network.ssid.EmptyNet</key>
+    <dict/>
+    <key>wifi.network.ssid.RealNet</key>
+    <dict>
+        <key>AutoJoinDisabled</key>
+        <true/>
+        <key>SecurityType</key>
+        <string>WPA3 Personal</string>
+    </dict>
+</dict>
+</plist>
+"#;
+        let meta = parse_macos_known_networks_plist(xml);
+        assert_eq!(meta["EmptyNet"].autoconnect, Some(true));
+        assert_eq!(meta["EmptyNet"].security, None);
+        assert_eq!(meta["RealNet"].autoconnect, Some(false));
+        assert_eq!(meta["RealNet"].security, Some(SecurityType::Wpa3));
     }
 }

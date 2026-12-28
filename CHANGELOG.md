@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de **Airlock** se documentan en este archivo.
 
+## [0.1.2] - 2026-12-27
+
+### Corregido
+- **QR PNG seguro:** `save_qr_png` ahora guarda el PNG con permisos `0600` en Linux y macOS (igual que las exportaciones CSV/JSON/TXT).
+- **Exportación de redes protegidas sin clave recuperable:** si una red protegida devuelve `Ok(None)` o clave vacía al exportar, se registra como error en el archivo exportado y se muestra aviso de exportación incompleta.
+- **Windows (XML SSID):** el bloque `<SSID>` ya no se decodifica dos veces; las entidades XML del SSID se decodifican una sola vez.
+- **Windows (limpieza temporal):** los errores al sobrescribir archivos XML temporales con ceros ahora se reportan en lugar de ignorarse.
+- **macOS (`known-networks.plist`):** el parser maneja correctamente elementos `<dict/>` vacíos y `<dict>` anidados sin asignar metadatos de una red a otra.
+- **UI:** la barra inferior refleja que en macOS las claves también se consultan al conectar, y el modal QR no muestra `(Red abierta / sin clave)` en redes protegidas sin clave recuperable.
+- **Release CI:** ambos targets de macOS (`arm64` y `x86_64`) se compilan en un único runner `macos-latest`.
+
 ## [0.1.1] - 2026-12-27
 
 ### Corregido

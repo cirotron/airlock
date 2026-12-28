@@ -195,20 +195,37 @@ impl AirlockApp {
                     } => {
                         let mut failed_ssids = Vec::new();
                         for p in &mut profiles {
-                            if matches!(
-                                p.password,
-                                PasswordState::NotLoaded | PasswordState::Error(_)
-                            ) && p.security != SecurityType::Open
-                            {
-                                match backend.get_password(&p.id, &p.ssid) {
-                                    Ok(pass) => p.password = PasswordState::Loaded(pass),
-                                    Err(e) => {
-                                        failed_ssids.push(p.ssid.clone());
-                                        p.password = PasswordState::Error(e);
+                            if p.security == SecurityType::Open {
+                                continue;
+                            }
+                            match &p.password {
+                                PasswordState::NotLoaded | PasswordState::Error(_) => {
+                                    match backend.get_password(&p.id, &p.ssid) {
+                                        Ok(Some(pass)) if !pass.is_empty() => {
+                                            p.password = PasswordState::Loaded(Some(pass));
+                                        }
+                                        Ok(_) => {
+                                            failed_ssids.push(p.ssid.clone());
+                                            p.password = PasswordState::Error(
+                                                "contraseña no disponible".to_string(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            failed_ssids.push(p.ssid.clone());
+                                            p.password = PasswordState::Error(e);
+                                        }
                                     }
                                 }
-                            } else if matches!(p.password, PasswordState::Loading) {
-                                failed_ssids.push(p.ssid.clone());
+                                PasswordState::Loaded(Some(pass)) if !pass.is_empty() => {}
+                                PasswordState::Loaded(_) => {
+                                    failed_ssids.push(p.ssid.clone());
+                                    p.password = PasswordState::Error(
+                                        "contraseña no disponible".to_string(),
+                                    );
+                                }
+                                PasswordState::Loading => {
+                                    failed_ssids.push(p.ssid.clone());
+                                }
                             }
                         }
                         let count = profiles.len();
@@ -652,11 +669,12 @@ impl AirlockApp {
                                 .size(12.5),
                         );
                     } else {
-                        ui.label(
-                            RichText::new("Las contraseñas se consultan solo al revelar, copiar, generar QR o exportar.")
-                                .color(TEXT_MUTED)
-                                .size(12.0),
-                        );
+                        let footer_hint = if cfg!(target_os = "macos") {
+                            "Las contraseñas se consultan solo al revelar, copiar, generar QR, exportar o conectar."
+                        } else {
+                            "Las contraseñas se consultan solo al revelar, copiar, generar QR o exportar."
+                        };
+                        ui.label(RichText::new(footer_hint).color(TEXT_MUTED).size(12.0));
                     }
                 });
             });
@@ -712,12 +730,13 @@ impl AirlockApp {
                             .color(TEXT_PRIMARY),
                     );
 
-                    let pass_display = match &profile.password {
-                        PasswordState::Loaded(Some(p)) => p.as_str(),
-                        PasswordState::Loaded(None) => "(Red abierta / sin clave)",
-                        PasswordState::Loading => "Cargando...",
-                        PasswordState::Error(e) => e.as_str(),
-                        PasswordState::NotLoaded => "—",
+                    let pass_display = match (&profile.security, &profile.password) {
+                        (SecurityType::Open, _) => "(Red abierta)",
+                        (_, PasswordState::Loaded(Some(p))) => p.as_str(),
+                        (_, PasswordState::Loaded(None)) => "(Sin contraseña guardada / no recuperable)",
+                        (_, PasswordState::Loading) => "Cargando...",
+                        (_, PasswordState::Error(e)) => e.as_str(),
+                        (_, PasswordState::NotLoaded) => "—",
                     };
                     ui.label(
                         RichText::new(pass_display)
